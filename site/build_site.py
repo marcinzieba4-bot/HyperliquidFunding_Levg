@@ -373,7 +373,7 @@ def head(title, desc):
             '.flow{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px;margin:8px 0}.flow div{border-top:3px solid var(--a);padding-top:6px;font-size:.86rem;color:var(--ink2)}'
             '.flow div.b{border-color:var(--b)}.flow div.c{border-color:var(--c)}.flow b{display:block;color:var(--ink);font-size:.9rem}'
             '.tall{max-height:560px;overflow:auto}details{margin:6px 0}summary{cursor:pointer;font-weight:600}'
-            '.lvl{display:grid;grid-template-columns:repeat(auto-fit,minmax(132px,1fr));gap:8px;margin:8px 0}.lvl div{border:1px solid var(--line);border-radius:6px;padding:8px 10px;font-size:.8rem;color:var(--ink2)}'
+            '.vt th,.vt td{font-size:.8rem;padding-left:5px;padding-right:5px}.lvl{display:grid;grid-template-columns:repeat(auto-fit,minmax(132px,1fr));gap:8px;margin:8px 0}.lvl div{border:1px solid var(--line);border-radius:6px;padding:8px 10px;font-size:.8rem;color:var(--ink2)}'
             '.lvl b{display:block;font-size:1.05rem;color:var(--ink);font-variant-numeric:tabular-nums}.lvl .now{border-color:var(--ink)}.lvl .red b{color:var(--neg)}.lvl .amb b{color:var(--warn)}'
             '</style></head>')
 
@@ -535,6 +535,10 @@ total leverage = 1 ÷ ((1 − LTV) + 1 ÷ HL leverage) = 1 ÷ ({1 - LTV:.2f} + {
         r = pd.read_csv(DATA / VENUES[vk]["rates"], index_col=0, parse_dates=True).borrow_apr
         return r.loc[since:].mean() * 100
     t12s = str((pd.Timestamp(S["end"]) - pd.Timedelta(days=365)).date())
+    def liq_cost(vk):
+        mk = {"morpho_arb": "morpho_eth", "morpho_base": "morpho_eth"}.get(vk, vk)
+        r = V["mech"][(V["mech"].venue == mk) & (V["mech"].oracle == "calibrated")] if "mech" in V and "rule" in V["mech"] else []
+        return f'{r.iloc[0].loss_per_liq_pct_capital:.0f}%' if len(r) and r.iloc[0].liq_lending > 0 else "–"
     if "best" in V:
         bst, two = V["best"], V["two_x"]
         l12 = V["l12"].set_index(["venue", "ltv", "hl_lev"])
@@ -548,23 +552,24 @@ total leverage = 1 ÷ ((1 − LTV) + 1 ÷ HL leverage) = 1 ÷ ({1 - LTV:.2f} + {
             except KeyError:
                 l12b = np.nan
             vt += (f'<tr><td>{VNAME[vk]}</td><td>{vv["lt"] * 100:g}%</td><td class="l">{RULE[vv["mode"]]}</td><td>{avg_borrow(vk, "2024-01-05"):.1f}%</td>'
-                   f'<td>{pct(t2.cagr * 100)}</td><td>{b.ltv:.0%} / {b.hl_lev:.0f}× ({b.total_lev:.2f}×)</td><td><b>{pct(b.cagr * 100)}</b></td><td>{pct(l12b)}</td><td>{b.valve_per_year:.1f}</td></tr>')
+                   f'<td>{pct(t2.cagr * 100)}</td><td>{b.ltv:.0%} / {b.hl_lev:.0f}× ({b.total_lev:.2f}×)</td><td><b>{pct(b.cagr * 100)}</b></td><td>{pct(l12b)}</td><td>{b.valve_per_year:.1f}</td><td>{liq_cost(vk)}</td></tr>')
         for vk in ["morpho_arb", "morpho_base", "hyperlend"]:
             r_ = V["l12"][V["l12"].venue == vk]
             if len(r_):
                 r2 = r_.iloc[0]
                 vv = VENUES[vk]
                 vt += (f'<tr><td>{VNAME[vk]}</td><td>{vv["lt"] * 100:g}%</td><td class="l">{RULE[vv["mode"]]}</td><td>{avg_borrow(vk, t12s):.1f}%*</td>'
-                       f'<td>–</td><td>{r2.ltv:.0%} / {r2.hl_lev:.0f}×</td><td>–</td><td>{pct(r2.cagr * 100)}</td><td>–</td></tr>')
+                       f'<td>–</td><td>{r2.ltv:.0%} / {r2.hl_lev:.0f}×</td><td>–</td><td>{pct(r2.cagr * 100)}</td><td>–</td><td>{liq_cost(vk)}</td></tr>')
     venues = f"""
 <h2>Which lender</h2>
 <p>Same engine, same valve, each lender's own USDC borrow-rate history and liquidation rule, window 5 Jan 2024 to {dstr(S['end'])} (the first day Morpho has a rate history). Best = highest return with no liquidation, both margins ≥3%, and still no liquidation when the oracle is assumed twice as wick-sensitive.</p>
-<div class="panel tscroll"><table><thead><tr><th>Lender</th><th>Liq. threshold</th><th class="l">What a liquidation takes</th><th>Avg borrow</th><th>2× (70%/5×)</th><th>Best robust setting</th><th>Its CAGR</th><th>Last 12m</th><th>Unwinds / yr</th></tr></thead><tbody>{vt}</tbody></table>
-<p class="note">* last 12 months only (shorter history). HyperLend has no wstETH: its collateral is UETH with no staking yield, a 65% borrow limit and a 15% liquidation bonus. Fluid (88% threshold, liquidates only back to the threshold at 2.5%) has the gentlest liquidation but no public rate history and charged 5.5-5.8% in Dec 2026. Spark (83/84%) prices USDS/DAI at the Sky Savings Rate + 1-1.25% by governance.</p></div>
+<div class="panel tscroll"><table class="vt"><thead><tr><th>Lender</th><th>Liq. at</th><th class="l">Liquidation takes</th><th>Borrow</th><th>At 2×</th><th>Best robust</th><th>Its CAGR</th><th>Last 12m</th><th>Unwinds/yr</th><th>1 liq. costs†</th></tr></thead><tbody>{vt}</tbody></table>
+<p class="note">Borrow: average USDC borrow rate over the window. At 2×: LTV 70%, HL 5×. * last 12 months only (shorter history). † Unwind valve off, LTV 9 points below that lender's threshold, HL 8×, same rates for all, Aug 2023 to now: average loss per lending liquidation, % of capital (Compound III takes all collateral and keeps 10%, the short is then left unhedged until rebuilt). HyperLend has no wstETH: its collateral is UETH with no staking yield, a 65% borrow limit and a 15% liquidation bonus. Fluid (88% threshold, liquidates only back to the threshold at 2.5%) has the gentlest liquidation but no public rate history and charged 5.5-5.8% in Dec 2026. Spark (83/84%) prices USDS/DAI at the Sky Savings Rate + 1-1.25% by governance.</p></div>
 <ul>
-<li><b>Thresholds of 85-86% (Compound, Morpho) allow LTV 75%;</b> Aave Arbitrum's 79% caps it near 70%, which costs about 4 points a year.</li>
-<li><b>Above 75% LTV it gets worse, not better:</b> at 78-80% ordinary noise keeps firing the unwind, or a gap jumps it; returns fall to 6-17% or the book is liquidated.</li>
-<li><b>Morpho Ethereum</b> had the best robust return since 2024 and loses only 4.4% of the debt if liquidated, but only about $4M was free to borrow in Dec 2026. Compound Arbitrum (the model book) has the longest history, cheap transfers and an 8,000 wstETH supply cap.</li>
+<li><b>Thresholds of 85-86% (Compound, Morpho) allow LTV 75%;</b> Aave's 79-82% caps it near 70%, which costs about 2-4 points a year.</li>
+<li><b>75% is the practical ceiling:</b> in tests at 78-80% ordinary noise kept firing the unwind, or a gap got through it and the book was liquidated.</li>
+<li><b>With the unwind working, the lender barely matters</b> (no liquidation anywhere). <b>If it fails, it matters a lot:</b> one Compound III liquidation cost about half the capital at this leverage, Morpho about a fifth, Aave about a tenth, Fluid a few percent.</li>
+<li><b>Morpho Ethereum</b> had the best robust return since 2024, but only about $4M was free to borrow in Dec 2026. Compound Arbitrum (the model book) has the longest history, cheap CCTP transfers and an 8,000 wstETH supply cap.</li>
 </ul>"""
     # 25%
     need = V.get("need")
