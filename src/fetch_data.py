@@ -187,35 +187,85 @@ def _block_ts(rpc, blocks):
     return [int(r["timestamp"], 16) if r else None for r in res]
 
 
-def fetch_comet_rates(rpc: RPC, comet: str, label: str) -> pd.DataFrame:
+SAMPLE_HOURS = (3, 9, 15, 21)   # rates are averaged over 4 reads a day. A single 00:00 read is biased:
+                                 # Aave Ethereum USDC jumps to ~14% for a few blocks at midnight UTC.
+
+
+def _daily_blocks(rpc: RPC, hour: int = 0):
+    """One block per day at ~hour:00 UTC, from a coarse block<->time grid."""
     latest = int(rpc.call({"jsonrpc": "2.0", "id": 1, "method": "eth_blockNumber", "params": []})["result"], 16)
-    # build a block<->time map from a coarse grid, then aim one sample at 00:00 UTC each day
     grid = np.linspace(1, latest, 240).astype(int)
     ts = np.array(_block_ts(rpc, grid), dtype=float)
-    days = pd.date_range(START, datetime.now(timezone.utc), freq="D")
-    targets = np.interp([d.timestamp() for d in days], ts, grid).astype(int)
-    util = _rpc_batch(rpc, [("eth_call", [{"to": comet, "data": SEL_UTIL}, hex(b)]) for b in targets])
+    days = pd.date_range(START, datetime.now(timezone.utc) - pd.Timedelta(hours=22), freq="D")
+    return days, np.interp([(d + pd.Timedelta(hours=hour)).timestamp() for d in days], ts, grid).astype(int)
+
+
+def _avg_over_day(rpc: RPC, read_one, label: str) -> pd.DataFrame:
+    """read_one(days, blocks) -> list of (day, block, rate | None); averages SAMPLE_HOURS reads per day."""
     rows = []
-    calls_b, idx = [], []
-    for d, b, u in zip(days, targets, util):
-        if not u or u == "0x":  # market not deployed yet at that block
-            continue
-        uh = u[2:].rjust(64, "0")
-        calls_b.append(("eth_call", [{"to": comet, "data": SEL_BORROW_RATE + uh}, hex(b)]))
-        idx.append((d, b, int(u, 16) / 1e18))
-    br = _rpc_batch(rpc, calls_b)
-    for (d, b, u), rb in zip(idx, br):
-        if not rb or rb == "0x":
-            continue
-        rows.append({
-            "time": d.floor("D"),
-            "block": b,
-            "utilization": u,
-            "borrow_apr": int(rb, 16) * SECONDS_PER_YEAR / 1e18,
-        })
-    df = pd.DataFrame(rows).drop_duplicates("time").set_index("time")
-    print(f"Compound {label}: {len(df)} days {df.index[0]} .. {df.index[-1]}, "
-          f"borrow APR mean {df.borrow_apr.mean():.2%}")
+    for hr in SAMPLE_HOURS:
+        days, targets = _daily_blocks(rpc, hr)
+        rows += [r for r in read_one(days, targets) if r[2] is not None]
+    df = pd.DataFrame(rows, columns=["time", "block", "borrow_apr"])
+    df = df[df.borrow_apr > 0].groupby("time").agg(block=("block", "min"), borrow_apr=("borrow_apr", "mean"),
+                                                   n_reads=("borrow_apr", "size"))
+    print(f"{label}: {len(df)} days {df.index[0]} .. {df.index[-1]}, borrow APR mean {df.borrow_apr.mean():.2%}")
+    return df
+
+
+def fetch_aave_rates(rpc: RPC, pool: str, asset: str, label: str) -> pd.DataFrame:
+    """Aave v3 (and forks): Pool.getReserveData(asset) word 4 = currentVariableBorrowRate (ray, APR)."""
+    data = "0x35ea6a75" + asset[2:].lower().rjust(64, "0")
+
+    def read_one(days, targets):
+        res = _rpc_batch(rpc, [("eth_call", [{"to": pool, "data": data}, hex(b)]) for b in targets])
+        return [(d.floor("D"), b, int(r[2 + 64 * 4: 2 + 64 * 5], 16) / 1e27 if r and len(r) >= 2 + 64 * 5 else None)
+                for d, b, r in zip(days, targets, res)]
+    return _avg_over_day(rpc, read_one, f"Aave {label}")
+
+
+def fetch_comet_rates(rpc: RPC, comet: str, label: str) -> pd.DataFrame:
+    def read_one(days, targets):
+        util = _rpc_batch(rpc, [("eth_call", [{"to": comet, "data": SEL_UTIL}, hex(b)]) for b in targets])
+        idx = [(d, b, u) for d, b, u in zip(days, targets, util) if u and u != "0x"]  # skip pre-deployment
+        br = _rpc_batch(rpc, [("eth_call", [{"to": comet, "data": SEL_BORROW_RATE + u[2:].rjust(64, "0")}, hex(b)])
+                              for d, b, u in idx])
+        return [(d.floor("D"), b, int(rb, 16) * SECONDS_PER_YEAR / 1e18 if rb and rb != "0x" else None)
+                for (d, b, u), rb in zip(idx, br)]
+    return _avg_over_day(rpc, read_one, f"Compound {label}")
+
+
+# --------------------------------------------------------------- Morpho / HyperLend (public APIs)
+MORPHO_WSTETH_USDC = {  # LLTV 86%, AdaptiveCurveIRM
+    "ethereum": (1, "0xb323495f7e4148be5643a4ea4a8221eef163e4bccfdedc2a6f4696baacbc86cc"),
+    "base": (8453, "0x13c42741a359ac4a8aa8287d2be109dcf28344484f91185f9a79bd5a805a55ae"),
+    "arbitrum": (42161, "0x33e0c8ab132390822b07e5dc95033cf250c963153320b7ffca73220664da2ea0"),
+}
+
+
+def fetch_morpho_rates(chain: str) -> pd.DataFrame:
+    """Morpho Blue daily borrow APY (API) -> continuously-compounded APR."""
+    cid, mid = MORPHO_WSTETH_USDC[chain]
+    now = int(time.time())
+    q = ("query($id:String!,$c:Int!,$s:Int!,$e:Int!){marketById(marketId:$id,chainId:$c){historicalState"
+         "{borrowApy(options:{startTimestamp:$s,endTimestamp:$e,interval:DAY}){x y}}}}")
+    r = S.post("https://api.morpho.org/graphql", timeout=60,
+               json={"query": q, "variables": {"id": mid, "c": cid, "s": now - 4 * 365 * 86400, "e": now}}).json()
+    pts = r["data"]["marketById"]["historicalState"]["borrowApy"]
+    df = pd.DataFrame([(pd.Timestamp(p["x"], unit="s", tz="UTC").floor("D"), np.log1p(p["y"]))
+                       for p in pts if p["y"] is not None], columns=["time", "borrow_apr"])
+    df = df.drop_duplicates("time", keep="last").set_index("time").sort_index()
+    print(f"Morpho {chain}: {len(df)} days {df.index[0]} .. {df.index[-1]}, mean {df.borrow_apr.mean():.2%}")
+    return df
+
+
+def fetch_hyperlend_rates() -> pd.DataFrame:
+    tok = "0xb88339CB7199b77E23DB6E890353E22632Ba630f"   # USDC on HyperEVM
+    h = S.get(f"https://api.hyperlend.finance/data/interestRateHistory?chain=hyperEvm&token={tok}", timeout=60).json()
+    df = pd.DataFrame([(pd.Timestamp(x["timestamp"], unit="ms", tz="UTC").floor("D"),
+                        int(x[tok]["currentVariableBorrowRate"]) / 1e27) for x in h], columns=["time", "borrow_apr"])
+    df = df.groupby("time").mean()
+    print(f"HyperLend: {len(df)} days {df.index[0]} .. {df.index[-1]}, mean {df.borrow_apr.mean():.2%}")
     return df
 
 
@@ -250,6 +300,21 @@ def main():
     import sys
     if "--minute" in sys.argv:
         fetch_eth_1m().to_parquet(DATA / "eth_usdt_1m.parquet")
+        return
+    if "--aave" in sys.argv:
+        eth = RPC(["https://mainnet.gateway.tenderly.co", "https://eth-mainnet.public.blastapi.io"])
+        arb = RPC(["https://arbitrum.gateway.tenderly.co", "https://arbitrum-one.public.blastapi.io"])
+        fetch_aave_rates(arb, "0x794a61358D6845594F94dc1DB02A252b5b4814aD",
+                         "0xaf88d065e77c8cC2239327C5EDb3A432268e5831", "arbitrum USDC").to_csv(
+            DATA / "aave_usdc_arbitrum_daily.csv")
+        fetch_aave_rates(eth, "0x87870Bca3F3fD6335C3F4ce8392D69350B4fA4E2",
+                         "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48", "ethereum USDC").to_csv(
+            DATA / "aave_usdc_ethereum_daily.csv")
+        return
+    if "--morpho" in sys.argv:
+        for ch in MORPHO_WSTETH_USDC:
+            fetch_morpho_rates(ch).to_csv(DATA / f"morpho_wsteth_usdc_{ch}_daily.csv")
+        fetch_hyperlend_rates().to_csv(DATA / "hyperlend_usdc_daily.csv")
         return
     if "--boros-only" in sys.argv:
         fetch_boros().to_csv(DATA / "boros_hl_eth_mark_apr_daily.csv", index=False)
