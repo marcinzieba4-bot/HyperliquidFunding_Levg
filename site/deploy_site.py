@@ -6,11 +6,13 @@
 
 Idempotent (a second run updates the numbers, nothing is duplicated):
   1. uploads Strategies/LoopedBasis/index.html (full report), .../status/index.html (what is on now) and .../trades.csv
-  2. strategies/index.html: tab button + overview card in "Crypto Strategies" right after WeekendETH Straddle,
-     and _CONTENT["looped-basis"] (iframe to the full report) right after the WeekendETH block
-  3. index.html (Strategy Desk): a card right after WeekendETH Straddle, in the server HTML and in the React payload;
-     the "N systematic strategies" sentence follows the number of desk cards
-  4. data/strategy_desk.json: the "looped-basis" signal line (other entries untouched)
+  2. strategies/index.html: Looped Basis takes the place of Leveraged Basis (Derive): first tab and first overview card
+     in "Crypto Strategies"; the Leveraged Basis tab and card are removed; _CONTENT["looped-basis"] (iframe to the full
+     report) is added before the ?s= handler, and _CONTENT["leveraged-basis"] points at it, so old links land here
+  3. index.html (Strategy Desk): the Leveraged Basis card is removed and the Looped Basis card (styled like WeekendETH's)
+     goes first, in the server HTML and in the React payload; "N systematic strategies" follows the number of cards
+  4. data/strategy_desk.json: "looped-basis" signal line first, "leveraged-basis" entry removed (others untouched)
+The old Derive report at /Strategies/LeveragedBasis/ is not touched (still reachable by its URL).
 Live files are fetched right before patching (other projects edit the same pages).
 Every overwritten file is first copied to veerock-site/backups/<UTC>-veerock-site-static-<path>.
 index.txt (the client-side navigation payload) is not touched, same as the other strategy deploys.
@@ -33,6 +35,7 @@ ID, NAME, BASE = "looped-basis", "Looped Basis", "/Strategies/LoopedBasis/"
 SUB = "HL ETH short · wstETH/USDC loop · instant unwind"
 SRC, SRC_NAME, SRC_BASE, SRC_MARK = "weekend-eth", "WeekendETH Straddle", "/Strategies/WeekendETH/", "WeekendETH"   # we sit right after this one
 FALLBACK, FB_NAME, FB_BASE, FB_MARK = "candle-cta", "CandleCTA ETH", "/Strategies/CandleCTA/", "CandleCTA"          # if WeekendETH is gone
+OLD = "leveraged-basis"          # Leveraged Basis (Derive): Looped Basis takes its place
 M = "−"
 WORDS = {3: "Three", 4: "Four", 5: "Five", 6: "Six", 7: "Seven", 8: "Eight", 9: "Nine", 10: "Ten"}
 
@@ -73,32 +76,37 @@ def match_bracket(s, start):
 
 
 # ---------------------------------------------------------------- strategies/index.html
-def patch_strategies(html, c):
-    before = html
-    html = re.sub(r'<button class="strat-btn[^>]*data-strategy="%s"[^>]*>[^<]*</button>' % ID, "", html)
-    k = html.find(f"loadStrategy('{ID}',document.querySelector")
+BTN = r'<button class="strat-btn[^>]*data-strategy="%s"[^>]*>[^<]*</button>'
+
+
+def drop_overview_card(html, sid):
+    k = html.find(f"loadStrategy('{sid}',document.querySelector")
     if k > 0:
         a = html.rfind('<div class="card-hover', 0, k)
         html = html[:a].rstrip() + html[match_div(html, a):]
+    return html
+
+
+def patch_strategies(html, c):
+    before = html
+    # 1. take out our earlier insert and Leveraged Basis (Derive): its tab and overview card.
+    #    Its _CONTENT entries stay in the script (unused); old ?s=leveraged-basis links are pointed at us below.
+    for sid in (ID, OLD):
+        html = re.sub(BTN % sid, "", html)
+        html = drop_overview_card(html, sid)
     html = re.sub(r'\n// LoopedBasis-begin.*?// LoopedBasis-end', "", html, flags=re.S)
 
-    # tab button: after WeekendETH Straddle (else after CandleCTA ETH)
-    btn = (re.search(r'<button class="strat-btn[^>]*data-strategy="%s"[^>]*>[^<]*</button>' % SRC, html)
-           or re.search(r'<button class="strat-btn[^>]*data-strategy="%s"[^>]*>[^<]*</button>' % FALLBACK, html))
-    assert btn, "WeekendETH / CandleCTA tab button not found"
-    src_id = re.search(r'data-strategy="([^"]+)"', btn.group(0)).group(1)
-    label = re.search(r'>([^<]*)</button>', btn.group(0)).group(1)
-    mine = btn.group(0).replace(f'data-strategy="{src_id}"', f'data-strategy="{ID}"').replace(f">{label}</button>", f">{NAME}</button>")
-    mine = re.sub(r"(loadStrategy\(')%s(')" % re.escape(src_id), r"\g<1>%s\g<2>" % ID, mine)
-    html = html[:btn.end()] + mine + html[btn.end():]
+    # 2. tab button: first in the Crypto Strategies row (where Leveraged Basis was)
+    row = re.search(r'Crypto Strategies</span><div class="flex flex-wrap justify-center gap-1\.5">', html)
+    assert row, "Crypto Strategies tab row not found"
+    tmpl = re.search(r'<button class="(strat-btn[^"]*)"', html[row.end():])
+    assert tmpl, "no tab button to copy the style from"
+    mine = f'<button class="{tmpl.group(1)}" data-strategy="{ID}" onclick="loadStrategy(\'{ID}\',this)">{NAME}</button>'
+    html = html[:row.end()] + mine + html[row.end():]
 
-    # overview card: after the WeekendETH card in the Crypto grid
-    k = html.find(f"loadStrategy('{SRC}',document.querySelector")
-    if k < 0:
-        k = html.find(f"loadStrategy('{FALLBACK}',document.querySelector")
-    assert k > 0, "WeekendETH / CandleCTA overview card not found"
-    a = html.rfind('<div class="card-hover', 0, k)
-    e = match_div(html, a)
+    # 3. overview card: first in the Crypto Strategies grid
+    grid = re.search(r'Crypto Strategies</h2>\s*<div class="grid[^"]*">', html)
+    assert grid, "Crypto Strategies card grid not found"
     card = (f'\n    <div class="card-hover cursor-pointer rounded-2xl border border-vr-gold bg-gradient-to-b from-vr-gold/8 to-vr-card p-7 flex flex-col" '
             f'onclick="loadStrategy(\'{ID}\',document.querySelector(\'[data-strategy={ID}]\'))">\n'
             f'      <div class="font-serif text-2xl font-bold text-vr-text mb-1">{NAME}</div>\n'
@@ -109,17 +117,16 @@ def patch_strategies(html, c):
             f'        <div><div class="font-serif text-xl font-bold text-vr-text">&#8722;{abs(c["maxdd"]):.1f}%</div><div class="text-vr-faint text-xs">Max DD · {c["liqs"]} liquidations</div></div>\n'
             f'        <div><div class="font-serif text-xl font-bold text-vr-text">{c["lev"]:.2f}&#215;</div><div class="text-vr-faint text-xs">Delta-neutral leverage</div></div>\n'
             f'      </div>\n      <span class="text-vr-gold text-xs font-semibold">View Strategy &#8594;</span>\n    </div>')
-    html = html[:e] + card + html[e:]
+    html = html[:grid.end()] + card + html[grid.end():]
 
-    # strategy content: after the WeekendETH block (else after the CandleCTA block)
-    anchor = "// WeekendETH-end"
+    # 4. strategy content, just before the ?s= deep-link handler (after every other _CONTENT assignment,
+    #    so the leveraged-basis alias wins)
+    anchor = "(function(){var p=new URLSearchParams(window.location.search)"
     i = html.find(anchor)
-    if i < 0:
-        anchor = "// CandleCTA-end"
-        i = html.find(anchor)
-    assert i > 0, "content anchor not found"
-    j = i + len(anchor)
-    content = (f'\n// LoopedBasis-begin: {NAME} (crypto). Pages: {BASE} (+status/). Rendered by HyperliquidFunding_Levg site/build_site.py + site/deploy_site.py.\n'
+    assert i > 0, "deep-link handler not found"
+    assert html.rfind(f'_CONTENT["{OLD}"] =', 0, len(html)) < i, "a Leveraged Basis assignment follows the anchor"
+    content = (f'// LoopedBasis-begin: {NAME} (crypto) in the place of Leveraged Basis. Pages: {BASE} (+status/). '
+               'Rendered by HyperliquidFunding_Levg site/build_site.py + site/deploy_site.py.\n'
                f'_CONTENT["{ID}"] = \'<div class="mb-10"><div class="flex items-center gap-2 mb-4"><span class="w-6 h-px bg-vr-gold"></span>'
                '<span class="text-vr-gold text-xs font-semibold tracking-widest uppercase">Crypto Strategy</span></div>'
                f'<h1 class="font-serif text-4xl md:text-5xl font-bold text-vr-text mb-4">{NAME}</h1>'
@@ -130,10 +137,13 @@ def patch_strategies(html, c):
                f'largest drawdown {M}{abs(c["maxdd"]):.1f}%, {c["liqs"]} liquidations. {c["year"]} so far {pct(c["ytd"])}. '
                f'<a href="{BASE}status/" class="text-vr-gold">What is on now &#8594;</a></p></div>'
                f'<iframe src="{BASE}index.html" title="{NAME} strategy page" style="width:100%;height:1400px;border:1px solid #e5e5ee;border-radius:12px;background:#ffffff" '
-               'onload="try{var d=this.contentWindow.document;this.style.height=(d.documentElement.scrollHeight+32)+&#39;px&#39;}catch(e){}"></iframe>\';\n// LoopedBasis-end')
-    assert "'" not in content.split("= '", 1)[1].rsplit("';", 1)[0], "unescaped quote in _CONTENT"
-    html = html[:j] + content + html[j:]
-    assert html.count(f'data-strategy="{ID}"') == 1 and html.count(f'_CONTENT["{ID}"]') == 1 and html.count(f"loadStrategy('{ID}'") == 2
+               'onload="try{var d=this.contentWindow.document;this.style.height=(d.documentElement.scrollHeight+32)+&#39;px&#39;}catch(e){}"></iframe>\';\n'
+               f'_CONTENT["{OLD}"] = _CONTENT["{ID}"];\n// LoopedBasis-end\n')
+    body = content.split("= '", 1)[1].rsplit("';", 1)[0]
+    assert "'" not in body, "unescaped quote in _CONTENT"
+    html = html[:i] + content + html[i:]
+    assert re.search(BTN % OLD, html) is None and f"loadStrategy('{OLD}'" not in html
+    assert html.count(f'data-strategy="{ID}"') == 1 and html.count(f'_CONTENT["{ID}"] =') == 1 and html.count(f"loadStrategy('{ID}'") == 2
     return html, html != before
 
 
@@ -173,34 +183,52 @@ H_OPEN = '<div class="rounded-2xl border border-vr-border bg-vr-card p-7 flex fl
 R_OPEN = '[\\"$\\",\\"div\\",null,{\\"className\\":\\"rounded-2xl border border-vr-border bg-vr-card p-7 flex flex-col\\"'
 
 
-def patch_home(html, c):
-    before = html
-    k = html.find(f'id="sd-sigdot-{ID}"')                      # drop our earlier card (server HTML, then payload)
+def drop_desk_card(html, sid):
+    """Remove a Strategy Desk card from the server HTML and from the React payload."""
+    k = html.find(f'id="sd-sigdot-{sid}"')
     if k > 0:
         a = html.rfind(H_OPEN, 0, k)
         html = html[:a] + html[match_div(html, a):]
-        k = html.find(f'sd-sigdot-{ID}\\"')
+    k = html.find(f'sd-sigdot-{sid}\\"')
+    if k > 0:
         a = html.rfind(R_OPEN, 0, k)
         e = match_bracket(html, a)
-        assert html[a - 1] == ","
-        html = html[:a - 1] + html[e:]
-    assert ID not in html
+        if html[a - 1] == ",":
+            html = html[:a - 1] + html[e:]
+        else:
+            assert html[e] == ",", "desk card is neither preceded nor followed by a comma"
+            html = html[:a] + html[e + 1:]
+    return html
+
+
+def patch_home(html, c):
+    before = html
+    html = drop_desk_card(drop_desk_card(html, ID), OLD)     # our earlier card, and Leveraged Basis (Derive)
+    assert f"sd-sigdot-{ID}" not in html and f"sd-sigdot-{OLD}" not in html
     src = (SRC, SRC_NAME, SRC_BASE, SRC_MARK) if f'id="sd-sigdot-{SRC}"' in html else (FALLBACK, FB_NAME, FB_BASE, FB_MARK)
+    # server HTML: style copied from the WeekendETH card, placed first (where Leveraged Basis was)
     k = html.find(f'id="sd-sigdot-{src[0]}"')
     assert k > 0, "WeekendETH / CandleCTA desk card not found"
     a = html.rfind(H_OPEN, 0, k)
-    e = match_div(html, a)
-    html = html[:e] + retarget(html[a:e], c, False, src) + html[e:]
+    card = retarget(html[a:match_div(html, a)], c, False, src)
+    first = html.rfind(H_OPEN, 0, html.find('id="sd-sigdot-'))
+    html = html[:first] + card + html[first:]
+    # React payload: same
     k = html.find(f'sd-sigdot-{src[0]}\\"')
     assert k > 0, "WeekendETH / CandleCTA card not found in the React payload"
     a = html.rfind(R_OPEN, 0, k)
-    e = match_bracket(html, a)
-    html = html[:e] + "," + retarget(html[a:e], c, True, src) + html[e:]
+    card = retarget(html[a:match_bracket(html, a)], c, True, src)
+    first = html.rfind(R_OPEN, 0, html.find('sd-sigdot-', html.find(R_OPEN)))
+    html = html[:first] + card + "," + html[first:]
     n = len(set(re.findall(r'id="sd-sigdot-([^"]+)"', html)))
     pat = r'\b(' + "|".join(WORDS.values()) + r') systematic strategies'
     assert len(re.findall(pat, html)) == 2, "expected the 'N systematic strategies' sentence twice"
     html = re.sub(pat, f"{WORDS[n]} systematic strategies", html)
     assert html.count(f"sd-pfval-{ID}") == 2 and html.count(f"sd-sigtext-{ID}") == 2 and html.count(f"sd-pfval-{src[0]}") == 2
+    assert OLD not in html
+    ids = re.findall(r'id="sd-sigdot-([^"]+)"', html)
+    rsc = re.findall(r'sd-sigdot-([a-z0-9-]+)\\"', html)
+    assert ids[0] == ID and rsc[0] == ID and ids == rsc, (ids, rsc)
     return html, html != before
 
 
@@ -220,7 +248,8 @@ def main():
     if ch:
         changes["index.html"] = (home, "text/html")
     feed = json.loads(get("data/strategy_desk.json"))
-    feed["strategies"][ID] = json.load(open(os.path.join(SITE, "desk_entry.json")))
+    feed["strategies"].pop(OLD, None)
+    feed["strategies"] = {ID: json.load(open(os.path.join(SITE, "desk_entry.json"))), **{k: v for k, v in feed["strategies"].items() if k != ID}}
     changes["data/strategy_desk.json"] = (json.dumps(feed, indent=1, ensure_ascii=False), "application/json")
     if dry:
         for k, (body, _) in changes.items():
