@@ -254,7 +254,7 @@ def main():
     a1.set_title("Base loop: daily snapshot of both legs' risk", loc="left")
     a2.plot(h.index, h.hl_lev, color=SERIES[1])
     a2.set_ylabel("HL leverage x"); a2.set_ylim(0, 8)
-    a2.text(h.index[0], 7.2, "HL liquidation ~ 25x+ equity loss (2% maint. margin)", color=INK2, fontsize=8)
+    a2.text(h.index[0], 7.2, "HL liquidation at ~50x (2% maintenance margin)", color=INK2, fontsize=8)
     fig.tight_layout(); fig.savefig(OUT / "risk_path.png"); plt.close(fig)
 
     # 5. Boros fixed vs realised floating per contract

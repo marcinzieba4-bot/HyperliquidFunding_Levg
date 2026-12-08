@@ -20,7 +20,7 @@ ETH price, Lido yield, Compound borrow rates read on-chain, and Boros implied ra
 | 1 | **The carry is real and persistent.** Base loop (LTV 60%, HL 3x): **+16.3%/yr** over 3.6 years with no liquidations. Since Aug 2023 the max drawdown is only **-0.7%**. | Run the base settings. Expect **~6-8%/yr in today's regime** (last 12 months: 6.7%), not the 2024 numbers (29%). |
 | 2 | **Returns depend on the regime.** 2024 made 29% because funding averaged ~25% APR. 2025 made 9.9% and 2026 makes ~6.4%. | Size up when 30-day HL funding is well above the USDC borrow rate. When funding < borrow, the loop adds nothing: run LTV 0-30%. |
 | 3 | **Speed of transfers matters more than leverage.** With 1h reaction the base case never liquidates. With **4h or more** it gets liquidated once (Aug-5-2024 crash) and CAGR halves. | Automate it. Use a bot or alerts that act within **1 hour**, ideally minutes. Keep the long leg on **Arbitrum**, where HL's bridge lives (deposit ~1 min, withdraw ~3-5 min, $1). |
-| 4 | **LTV ≤ 60% and HL ≤ 3-4x is the safe zone.** LTV 65-70% gets liquidated 1-2 times (Aug-2024, Feb-2025 wicks). 75% blows up. HL 5x gets liquidated twice. | Keep **target LTV 50-60%** (liquidation at 86%) and **HL 2.5-3x**. Rebalance when ETH moves **±8%** from the last rebalance. |
+| 4 | **Hourly checks (section 4):** LTV ≤ 60% and HL ≤ 3-4x is the safe zone; LTV 65-70% gets liquidated 1-2 times. **With 10-minute transfers and rebalancing every 2% ETH move (section 5):** up to **1.7x total** is safe (65% LTV / 4x HL, 21% CAGR). **2.0x** (70% / 5x) survived 3.3 years at **25% CAGR**, but with only 1-4% to spare. **Above 2x**, liquidations depend on luck. | Run **65% / 4x (1.7x)** with a bot that rebalances on every 2-3% move. Treat **2x as the hard ceiling**, not a target. |
 | 5 | **Boros fixed funding is priced fairly**: locked rates ≈ realised funding (+0.1pp average over 14 finished contracts). Fixing 100% gave up ~0.8pp/yr of return and cut volatility ~40%. Fixing *only when Boros > trailing 30-day funding* matched floating (7.3% vs 7.2%). | Use Boros **tactically**. Lock (short YU) when the implied rate is rich vs recent funding, or when funding looks set to collapse (Jan-Apr 2026: +3.5 to +5.3pp). Today Jan-27 is at **6.3%** vs 30-day realised 4.1% and 1-year 6.0%. Locking now is reasonable. |
 | 6 | **Fixed costs kill small accounts on mainnet.** $10k pays **8.8%/yr** in costs at $15/rebalance. On Arbitrum at ~$3 it pays 2.6%. | Below ~$50k use **Arbitrum Compound**; it also had slightly cheaper USDC borrow (3.7% vs 4.0% over the last 30 days). |
 | 7 | **Negative funding is the main non-liquidation risk.** May 2023, when HL was new, funding hit -127% APR for a month and caused the -10% drawdown. | Watch 7-day funding. If it is negative, reduce size or lock on Boros. A "carry filter" (de-lever when 7-day carry < 0) cut max drawdown from -10% to -6.4% for the same CAGR. |
@@ -163,7 +163,82 @@ liquidation, but 83% worst LTV). For reference, plain USDC supply on Compound is
 
 Full tables are in [`results/summary.md`](results/summary.md) and the CSVs in `results/`.
 
-## 5. Model and assumptions (and what they leave out)
+## 5. Faster transfers: how far can leverage go? (1-minute backtest)
+
+**Question:** if USDC moves between Compound and Hyperliquid in **10 minutes**, and a bot re-splits
+the money after every small ETH move, can total leverage go above 2x?
+
+**Engine:** `src/backtest_minute.py` (numba). It runs on 1.74M one-minute bars from 2023-08-17 to
+2026-12-07, with Arbitrum Compound (liquidation at 85%, 10% penalty) and Arbitrum borrow rates.
+- **Funds are really in flight.** When ETH rises, USDC is borrowed now and lands on HL margin 10
+  minutes later. When ETH falls, USDC leaves HL now ($1 fee) and repays debt 10 minutes later.
+  While in transit it protects neither leg.
+- **Liquidations** are checked on every minute's high/low.
+- **Rebalancing:** every ±1/2/3% ETH move the equity is re-split. The position is shrunk at once
+  when total leverage is 3% over target. It is grown back only when no transfer is in flight.
+- **Optional "valve":** instant de-leverage that needs no transfer. Sell wstETH, repay, and buy back
+  the same ETH on HL, at the close of the minute when LTV or HL leverage passes the halfway point to
+  liquidation.
+- **Check against the hourly engine:** with instant transfers and the old rules it reproduces the
+  hourly result (18.2% vs 18.3%).
+
+**The constraint is the size of the worst moves, not transfer speed.** Worst ETH moves in the
+sample (Binance 1m):
+
+| window | worst drop | worst rise |
+|---|---|---|
+| 1 minute | −9.9% (2025-02-03 02:07) | +12.4% (2025-10-10 21:56) |
+| 10 minutes | −16.8% (2025-02-03) | +15.4% (2025-10-10) |
+| 60 minutes | −25.0% | +25.5% |
+
+Each leg needs a buffer bigger than the move that can happen before the money arrives. A 12% candle
+inside one minute can't be outrun by any transfer.
+
+![equity 10min](results/minute/equity_10min.png)
+
+Results with 10-minute transfers and a 2% band, $100k. "Cushion" is the extra ETH move that
+would still have been needed for a liquidation at the single worst minute of the 3.3 years:
+
+| setting (LTV / HL lev) | total lev | CAGR | last 12m | liquidations | Compound cushion | HL cushion |
+|---|---|---|---|---|---|---|
+| 60% / 3x | 1.36x | 17.4% | 7.1% | 0 | 13% | 16% |
+| **65% / 4x** | **1.67x** | **21.2%** | **8.6%** | **0** | **6.5%** | **8.5%** |
+| 70% / 5x | 2.0x | 25.4% | 10.1% | 0 | **1.1%** | 3.8% |
+| 72% / 6x + valve | 2.24x | 18.4% | 11.2% | 1 (HL, Oct-2025) | 2% | 0 |
+| 75% / 8x + valve | 2.67x | 5.2% | 10.9% | 3 (Feb-2025, Oct-2025) | – | – |
+
+![heatmap](results/minute/heatmap_10min_with_valve.png)
+
+What this means:
+- **Yes, fast transfers raise the safe leverage**, from ~1.36x (hourly checks, ±8% band) to
+  **~1.7x** with real margin to spare. 2.0x survived the whole sample with zero liquidations, at
+  25.4%/yr (10.1% over the last 12 months).
+- **2x is the ceiling, not a target.** At 2x the Aug-5-2024 crash (ETH −16% in 5 minutes) took
+  Compound LTV to 84% against 85% liquidation. The Feb-3-2025 and Oct-10-2025 rebounds took HL to
+  16-31x. Another wick 1-2% bigger would
+  have cost ~10% of collateral (Compound) or the whole HL margin.
+- **Above 2x, survival is luck.** 2.3x got liquidated at 5- and 10-minute transfer times but not at
+  1 or 30 minutes. 2.7x was liquidated in every variant. The grid is non-monotonic beyond 2x (7x
+  worse than 8x, for example), which shows these cells are timing coincidences, not edges.
+- **The valve barely changes the 10-minute result**, because the killer moves happen inside one
+  minute. It is still worth having, because it replaces transfer speed: at 2x with the valve, even
+  **4-hour** transfers stayed liquidation-free (23.6%). Without it, 30-minute transfers already
+  produced 3 liquidations.
+- **Constant transferring costs money.** A 2% band means ~890 transfers/yr; the HL $1 withdrawal fee
+  dominates. Costs run 1.9-2.7%/yr at $100k, ~4-5% at $25k and ~1.2-2.1% at $1M.
+  - A **3% band** halves the transfer count (~410/yr) at slightly higher CAGR, but leaves a thinner
+    HL cushion (5.6% vs 8.5% at 65%/4x).
+  - A **1% band** costs too much: ~3,200 transfers/yr, about 4%/yr in costs.
+
+**How to use it:**
+- Run **65% LTV / 4x HL** (≈1.7x total, ~8-9%/yr today).
+- Use a bot with three rules:
+  1. On every 2-3% ETH move, re-split USDC between the venues.
+  2. Shrink both legs immediately if total leverage is >3% over target.
+  3. Fire the instant valve at LTV 75% or HL ~7.5x.
+- Use 2x only with capital you accept losing 10-20% of in a once-a-year wick.
+
+## 6. Model and assumptions (and what they leave out)
 
 - **Prices:** Binance ETH/USDT 1h OHLC stand in for the HL oracle and Chainlink. Liquidations are checked against the **hourly high/low** before any rebalance can react. Spot wicks are deeper than Chainlink's, so this is conservative for Compound.
 - **Funding:** HL hourly `fundingHistory`, paid on the hourly close. 1.8% of missing hours are forward-filled.
@@ -188,12 +263,14 @@ Full tables are in [`results/summary.md`](results/summary.md) and the CSVs in `r
   - the small ETH delta of Boros' ETH margin.
 - **Boros:** fixed rate = daily mark APR of the nearest maturity at least 20 days out, minus a 0.3pp spread, then held to maturity and rolled. The notional is set at entry. Settlements in ETH are converted at spot.
 
-## 6. Reproduce
+## 7. Reproduce
 
 ```bash
 pip install -r requirements.txt
 python src/fetch_data.py          # downloads everything into data/ (Compound via public archive RPCs, slow)
 python src/run_backtests.py       # writes results/*.csv, *.png, summary.md
+python src/fetch_data.py --minute # 1-minute ETH prices (~1 min download, not committed)
+python src/run_minute.py          # 10-minute-transfer leverage study -> results/minute/
 ```
 
 Use `src/backtest.py::Params` to try other settings (LTV, HL leverage, band, latency, costs,

@@ -13,6 +13,7 @@ Sources (all public, no API key):
 Usage:  python src/fetch_data.py                   (everything -> data/*.csv)
         python src/fetch_data.py --boros-only      (only the Boros series)
         python src/fetch_data.py --compound-only   (only the Compound rates)
+        python src/fetch_data.py --minute          (1-minute ETH prices for backtest_minute.py)
 """
 from __future__ import annotations
 
@@ -91,6 +92,41 @@ def fetch_eth_ohlc() -> pd.DataFrame:
     df["time"] = pd.to_datetime(df["time"], unit="ms", utc=True)
     df = df.set_index("time").astype(float)
     print(f"ETH OHLC: {len(df)} hours {df.index[0]} .. {df.index[-1]}")
+    return df
+
+
+def fetch_eth_1m() -> pd.DataFrame:
+    """1-minute ETH/USDT OHLC from Binance's public archive (monthly + daily zip files).
+    Large (~1.9M rows), so it is written to data/eth_usdt_1m.parquet and not committed."""
+    import io
+    import zipfile
+
+    base = "https://data.binance.vision/data/spot"
+    frames = []
+    now = datetime.now(timezone.utc)
+    months = pd.date_range(START, now, freq="MS")
+    def grab(url):
+        r = S.get(url, timeout=120)
+        if r.status_code != 200:
+            return None
+        z = zipfile.ZipFile(io.BytesIO(r.content))
+        d = pd.read_csv(z.open(z.namelist()[0]), header=None, usecols=[0, 1, 2, 3, 4])
+        d.columns = ["time", "open", "high", "low", "close"]
+        return d
+    for m in months:
+        d = grab(f"{base}/monthly/klines/ETHUSDT/1m/ETHUSDT-1m-{m:%Y-%m}.zip")
+        if d is None:  # current month: monthly file not published yet -> daily files
+            for day in pd.date_range(m, now - pd.Timedelta(days=1), freq="D"):
+                dd = grab(f"{base}/daily/klines/ETHUSDT/1m/ETHUSDT-1m-{day:%Y-%m-%d}.zip")
+                if dd is not None:
+                    frames.append(dd)
+        else:
+            frames.append(d)
+    df = pd.concat(frames)
+    # Binance switched its spot archive to microsecond timestamps in 2025
+    df["time"] = pd.to_datetime(np.where(df.time > 1e14, df.time // 1000, df.time), unit="ms", utc=True)
+    df = df.drop_duplicates("time").set_index("time").sort_index().astype("float32")
+    print(f"ETH 1m: {len(df)} rows {df.index[0]} .. {df.index[-1]}")
     return df
 
 
@@ -212,6 +248,9 @@ def fetch_boros() -> pd.DataFrame:
 
 def main():
     import sys
+    if "--minute" in sys.argv:
+        fetch_eth_1m().to_parquet(DATA / "eth_usdt_1m.parquet")
+        return
     if "--boros-only" in sys.argv:
         fetch_boros().to_csv(DATA / "boros_hl_eth_mark_apr_daily.csv", index=False)
         return
