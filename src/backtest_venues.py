@@ -151,8 +151,14 @@ def _sim(o, h, l, c, fund, stake_m, borr_m,
     a_f = 0.0; a_s = 0.0; a_b = 0.0; a_cost = cost0; a_liq = 0.0
     n_lc = 0; n_lh = 0; n_tr = 0; n_rs = 0; n_vl = 0; n_vh = 0
     mx_ltv = 0.0; mx_lev = 0.0
-    rec = np.zeros(((T // rec_every) + 2, 6)); r = 0
+    rec = np.zeros(((T // rec_every) + 2, 16)); r = 0
     ruined = False
+    # trade log: minute index, kind, USD amount, ETH price, LTV after, HL leverage after
+    #   1 open  2 resize up  3 resize down  4 USDC lending->HL  5 USDC HL->lending  6 valve: unwind loop
+    #   7 valve: HL stop  8 lending liquidation  9 HL liquidation  10 rebuild  11 take profit  12 re-hedge
+    EV = T // 4 + 64
+    ev_t = np.zeros(EV, np.int64); ev_k = np.zeros(EV, np.int64); ev_v = np.zeros((EV, 4)); ne = 0
+    ev_t[0] = 0; ev_k[0] = 1; ev_v[0, 0] = q * P; ev_v[0, 1] = P; ev_v[0, 2] = L; ev_v[0, 3] = x; ne = 1
 
     for i in range(1, T):
         Pp = c[i - 1]; P = c[i]; op = o[i]
@@ -185,10 +191,16 @@ def _sim(o, h, l, c, fund, stake_m, borr_m,
                                     a_cost += s * (sw + pf + vimp) + gas_trade
                                     D += s * vimp
                                     n_vl += 1
+                                    if ne < EV:
+                                        ev_t[ne] = i; ev_k[ne] = 6; ev_v[ne, 0] = s; ev_v[ne, 1] = Pe
+                                        ev_v[ne, 2] = D / (q * Pe) if q > 0.0 else 0.0
+                                        ev_v[ne, 3] = n * Pe / M if M > 0.0 else 0.0
+                                        ne += 1
                                     P_liq = D / (q * lt) if q > 0.0 else 0.0
                     lw = D / (q * lo) if q > 0.0 else 0.0
                     if lw > mx_ltv:
                         mx_ltv = lw
+                    a_liq0 = a_liq
                     if q > 0.0 and lw >= lt:
                         n_lc += 1
                         if mode == 0:            # Compound absorb: everything goes
@@ -217,6 +229,11 @@ def _sim(o, h, l, c, fund, stake_m, borr_m,
                             q -= seize
                             D -= rep
                             rehedge = True
+                    if lw >= lt and ne < EV:          # a lending liquidation happened in this step
+                        ev_t[ne] = i; ev_k[ne] = 8; ev_v[ne, 0] = a_liq - a_liq0; ev_v[ne, 1] = lo
+                        ev_v[ne, 2] = D / (q * lo) if q > 0.0 else 0.0
+                        ev_v[ne, 3] = n * lo / M if M > 0.0 else 0.0
+                        ne += 1
             else:
                 # ---------------- HL leg: valve (reduce-only stop on mark), then liquidation
                 if n > 0.0:
@@ -238,6 +255,11 @@ def _sim(o, h, l, c, fund, stake_m, borr_m,
                                     a_cost += dn * Pe * (sw + pf + vimp) + gas_trade
                                     D += dn * Pe * vimp
                                     n_vh += 1
+                                    if ne < EV:
+                                        ev_t[ne] = i; ev_k[ne] = 7; ev_v[ne, 0] = dn * Pe; ev_v[ne, 1] = Pe
+                                        ev_v[ne, 2] = D / (q * Pe) if q > 0.0 else 0.0
+                                        ev_v[ne, 3] = n * Pe / M if M > 0.0 else 0.0
+                                        ne += 1
                     ew = M - n * (hi - Pp)
                     lv = n * hi / ew if ew > 0.0 else 1e9
                     if lv > mx_lev:
@@ -249,6 +271,10 @@ def _sim(o, h, l, c, fund, stake_m, borr_m,
                         M = (1.0 - hl_liq_loss) * max(rem, 0.0) + n * Pp - n * Pp  # position closed
                         n = 0.0
                         n_lh += 1
+                        if ne < EV:
+                            ev_t[ne] = i; ev_k[ne] = 9; ev_v[ne, 0] = hl_liq_loss * max(rem, 0.0); ev_v[ne, 1] = P_l
+                            ev_v[ne, 2] = D / (q * P_l) if q > 0.0 else 0.0; ev_v[ne, 3] = 0.0
+                            ne += 1
                         rebuild = True
         # ---------------- marks to close, funding, accruals
         if n > 0.0:
@@ -294,12 +320,19 @@ def _sim(o, h, l, c, fund, stake_m, borr_m,
             q = Nn / P; D = L * Nn; M = Nn / x; n = q
             n_hl = 0; n_c = 0
             P_ref = P; i_ref = i
+            if ne < EV:
+                ev_t[ne] = i; ev_k[ne] = 10; ev_v[ne, 0] = q * P; ev_v[ne, 1] = P; ev_v[ne, 2] = L; ev_v[ne, 3] = x
+                ne += 1
             continue
         if rehedge and abs(n - q) > 0.0:   # partial liquidation shrank the long: cut the short
             dn = abs(n - q)
             M -= dn * P * pf
             a_cost += dn * P * pf
             n = q
+            if ne < EV:
+                ev_t[ne] = i; ev_k[ne] = 12; ev_v[ne, 0] = dn * P; ev_v[ne, 1] = P
+                ev_v[ne, 2] = D / (q * P) if q > 0.0 else 0.0; ev_v[ne, 3] = n * P / M if M > 0.0 else 0.0
+                ne += 1
 
         # ---------------- take profit (no reinvest)
         if (not reinvest) and (i - i_pay) >= 43200:
@@ -309,6 +342,10 @@ def _sim(o, h, l, c, fund, stake_m, borr_m,
                 M -= surplus
                 withdrawn += surplus
                 E -= surplus
+                if ne < EV:
+                    ev_t[ne] = i; ev_k[ne] = 11; ev_v[ne, 0] = surplus; ev_v[ne, 1] = P
+                    ev_v[ne, 2] = D / (q * P) if q > 0.0 else 0.0; ev_v[ne, 3] = n * P / M if M > 0.0 else 0.0
+                    ne += 1
                 P_ref = P * 10.0   # force a re-split below
 
         # ---------------- regular rebalance
@@ -327,6 +364,10 @@ def _sim(o, h, l, c, fund, stake_m, borr_m,
                 a_cost += tc + pc + gas_trade
                 n_rs += 1
                 V = q * P
+                if ne < EV:
+                    ev_t[ne] = i; ev_k[ne] = 2 if dq > 0.0 else 3; ev_v[ne, 0] = abs(dq) * P; ev_v[ne, 1] = P
+                    ev_v[ne, 2] = D / V if V > 0.0 else 0.0; ev_v[ne, 3] = n * P / M if M > 0.0 else 0.0
+                    ne += 1
             E = V - D + M + pend
             Mt = E * (1.0 / x) / denom
             pend_hl = 0.0
@@ -340,21 +381,36 @@ def _sim(o, h, l, c, fund, stake_m, borr_m,
                     D += amt
                     p_hl_amt[n_hl] = amt - gas_hl; p_hl_t[n_hl] = i + lag; n_hl += 1
                     a_cost += gas_hl; n_tr += 1
+                    if ne < EV:
+                        ev_t[ne] = i; ev_k[ne] = 4; ev_v[ne, 0] = amt; ev_v[ne, 1] = P
+                        ev_v[ne, 2] = D / V if V > 0.0 else 0.0; ev_v[ne, 3] = n * P / (M + pend_hl + amt) if M > 0.0 else 0.0
+                        ne += 1
             elif need < -min_tr * E and n_c < K:
                 amt = -need
                 M -= amt
                 p_c_amt[n_c] = amt - gas_c; p_c_t[n_c] = i + lag; n_c += 1
                 a_cost += gas_c; n_tr += 1
+                if ne < EV:
+                    ev_t[ne] = i; ev_k[ne] = 5; ev_v[ne, 0] = amt; ev_v[ne, 1] = P
+                    ev_v[ne, 2] = (D - amt) / V if V > 0.0 else 0.0; ev_v[ne, 3] = n * P / M if M > 0.0 else 0.0
+                    ne += 1
             P_ref = P; i_ref = i
 
         if i % rec_every == 0:
             V = q * P
+            pend = 0.0     # again: a transfer started this minute is in flight, not lost
+            for j in range(n_hl):
+                pend += p_hl_amt[j]
+            for j in range(n_c):
+                pend += p_c_amt[j]
             rec[r, 0] = i
             rec[r, 1] = V - D + M + pend + withdrawn
             rec[r, 2] = D / V if V > 0 else 0.0
             rec[r, 3] = n * P / M if M > 0 else 0.0
             rec[r, 4] = a_cost
             rec[r, 5] = withdrawn
+            rec[r, 6] = a_f; rec[r, 7] = a_s; rec[r, 8] = a_b; rec[r, 9] = a_liq
+            rec[r, 10] = q; rec[r, 11] = D; rec[r, 12] = M + pend; rec[r, 13] = n; rec[r, 14] = P; rec[r, 15] = P_ref
             r += 1
 
     V = q * P
@@ -369,7 +425,17 @@ def _sim(o, h, l, c, fund, stake_m, borr_m,
         E_end = withdrawn
     st = np.array([E_end, a_f, a_s, -a_b, -a_cost, -a_liq, n_lc, n_lh, n_tr, n_rs, n_vl, n_vh,
                    mx_ltv, mx_lev, 1.0 if ruined else 0.0, withdrawn])
-    return st, rec[:r]
+    # final mark (last minute) so the book's state is exact at the end of the data
+    rec[r, 0] = T - 1; rec[r, 1] = E_end; rec[r, 2] = D / V if V > 0 else 0.0; rec[r, 3] = n * P / M if M > 0 else 0.0
+    rec[r, 4] = a_cost; rec[r, 5] = withdrawn; rec[r, 6] = a_f; rec[r, 7] = a_s; rec[r, 8] = a_b; rec[r, 9] = a_liq
+    rec[r, 10] = q; rec[r, 11] = D; rec[r, 12] = M; rec[r, 13] = n; rec[r, 14] = P; rec[r, 15] = P_ref
+    r += 1
+    return st, rec[:r], ev_t[:ne], ev_k[:ne], ev_v[:ne]
+
+
+EVENT_NAMES = {1: "open", 2: "resize up", 3: "resize down", 4: "USDC lending->HL", 5: "USDC HL->lending",
+               6: "valve: unwind loop", 7: "valve: HL stop", 8: "lending liquidation", 9: "HL liquidation",
+               10: "rebuild", 11: "take profit", 12: "re-hedge"}
 
 
 def run(df: pd.DataFrame, p: VParams) -> dict:
@@ -381,7 +447,7 @@ def run(df: pd.DataFrame, p: VParams) -> dict:
     m_t = 1 / x
     em_lev = 1 / (m_t - p.em_frac * (m_t - p.hl_mmr))
     em_to_lev = p.em_to_lev if p.em_to_lev is not None else x
-    st, rec = _sim(
+    st, rec, ev_t, ev_k, ev_v = _sim(
         df.open.to_numpy(), df.high.to_numpy(), df.low.to_numpy(), df.close.to_numpy(),
         df.fund.to_numpy(), df.stake_m.to_numpy(), df.borr_m.to_numpy(),
         p.capital, L, x, p.band, p.lag_min, p.resize_down, p.resize_up, int(p.max_days * 1440),
@@ -394,7 +460,10 @@ def run(df: pd.DataFrame, p: VParams) -> dict:
             "ruined", "withdrawn"]
     s = dict(zip(keys, st))
     idx = df.index[rec[:, 0].astype(int)]
-    hist = pd.DataFrame(rec[:, 1:], index=idx, columns=["wealth", "ltv", "hl_lev", "costs", "withdrawn"])
+    hist = pd.DataFrame(rec[:, 1:], index=idx, columns=["wealth", "ltv", "hl_lev", "costs", "withdrawn", "funding",
+                                                       "staking", "borrow", "liq_loss", "q_wsteth_eth", "debt",
+                                                       "hl_margin", "short_eth", "eth", "p_ref"])
+    hist = hist[~hist.index.duplicated(keep="last")]
     yrs = (df.index[-1] - df.index[0]).total_seconds() / (365 * 86400)
     w = hist.wealth
     lw = s["max_ltv_seen"]; lv = s["max_hl_lev_seen"]
@@ -416,4 +485,7 @@ def run(df: pd.DataFrame, p: VParams) -> dict:
     # what is left: valve slippage, buying high / selling low inside crashes, residual delta
     out["slippage_other_apr"] = ((s["equity_end"] - p.capital) / p.capital / yrs
                                  - sum(out[f"{k}_apr"] for k in ("funding", "staking", "borrow", "costs", "liq_loss")))
-    return dict(metrics=out, hist=hist, params=p)
+    trades = pd.DataFrame({"time": df.index[ev_t], "kind": pd.Series(ev_k).map(EVENT_NAMES).to_numpy(),
+                           "usd": ev_v[:, 0], "eth_price": ev_v[:, 1], "ltv_after": ev_v[:, 2],
+                           "hl_lev_after": ev_v[:, 3]})
+    return dict(metrics=out, hist=hist, params=p, trades=trades)
